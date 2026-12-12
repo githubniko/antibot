@@ -49,6 +49,8 @@ class IndexBot extends ListBase
             throw new Exception($e->getMessage());
         }
         $this->Logger->log('PTR: ' . $hostname);
+        if ($hostname === $client_ip) return false;
+
         return $this->isListed($hostname);
     }
 

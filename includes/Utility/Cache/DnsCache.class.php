@@ -81,13 +81,13 @@ class DnsCache
         $hostname = gethostbyaddr($ip);
 
         // Определяем параметры кэширования
-        $isNegative = ($hostname === $ip);
+        $isNegative = ($hostname === false || $hostname === $ip);
         $ttl = $isNegative ? $negativeTtl : $positiveTtl;
 
         // Сохраняем в кэш (для негативных ответов сохраняем null)
         $this->setReverseDns($ip, $isNegative ? null : $hostname, $ttl);
 
-        return $hostname;
+        return $isNegative ? $ip : $hostname;
     }
 
     public function setReverseDns($ip, $hostname, $ttl)
