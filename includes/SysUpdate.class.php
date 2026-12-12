@@ -28,7 +28,12 @@ class SysUpdate
         $this->lastUpdate = $this->Config->init('sysupdate', 'lastupdate', '', 'дата последнего обновления системы');
 
         if ($this->enabled === true) {
-            $lock = new Lock($this->Config->BasePath . '.sysupgrade.lock');
+            $maxWait = (int)ini_get('max_execution_time');
+            // PHP uses 0 for unlimited execution; Lock requires a finite timeout.
+            if ($maxWait <= 0) {
+                $maxWait = PHP_INT_MAX;
+            }
+            $lock = new Lock($this->Config->BasePath . '.sysupgrade.lock', true, $maxWait);
             $lock->Lock();
             $this->Logger->log("Start upgrade", [get_class($this)]);
             if ($this->isUpdate()) {

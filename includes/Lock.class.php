@@ -3,262 +3,252 @@
 namespace WAFSystem;
 
 /**
- * Класс для межпроцессной блокировки с использованием файловых блокировок
- * Поддерживает:
- * - Блокировку с ожиданием
- * - Неблокирующие попытки
- * - Проверку состояния блокировки
- * - Ожидание освобождения без захвата
- * - Автоочистку зависших блокировок
+ * Межпроцессная блокировка локального файла через flock().
+ * PID в файле служит только для диагностики, а не для определения владельца.
+ * Lock-файлы не удаляются: удаление/подмена файла нарушает взаимное исключение.
+ * Все участники должны использовать flock() на одном и том же файле.
  */
 class Lock
 {
-    /**
-     * @var string Путь к файлу блокировки
-     */
+    /** @var string Путь к постоянному локальному lock-файлу. */
     private $lockFilePath;
-
-    /**
-     * @var resource|null Хэндл файла блокировки
-     */
+    /** @var resource|null Дескриптор удерживаемой блокировки. */
     private $lockHandle = null;
-
-    /**
-     * @var int Счетчик вложенных блокировок
-     */
+    /** @var int Глубина вложенного захвата этим объектом. */
     private $lockCount = 0;
-
-    /**
-     * @var int PID текущего процесса
-     */
+    /** @var int PID процесса, которому принадлежит состояние объекта. */
     private $pid;
-
-    /**
-     * @var bool Использовать ли блокирующий режим
-     */
+    /** @var bool Ждать освобождения или выполнить одну попытку. */
     private $isBlocking;
-
-    /**
-     * @var int Максимальное время ожидания в секундах
-     */
+    /** @var float Максимальное ожидание Lock() в секундах. */
     private $maxWait;
 
     /**
-     * @var int Время последней блокировки
-     */
-    private $lastLockTime = 0;
-
-    /**
-     * @var int Время жизни блокировки (сек) после которого считается зависшей
-     */
-    private $staleLockThreshold = 30;
-
-    /**
-     * Конструктор
-     * 
-     * @param string $lockFilePath Путь к файлу блокировки
-     * @param bool $isBlocking Блокирующий режим (true - ждать, false - возвращать false при занятости)
-     * @param int $maxWait Максимальное время ожидания в блокирующем режиме (секунд)
+     * Создаёт каталог блокировки, но не захватывает ресурс.
+     * @param string $lockFilePath Путь к локальному файлу в доверенном каталоге.
+     * @param bool $isBlocking true — ждать до maxWait, false — одна попытка.
+     * @param int|float $maxWait Неотрицательный таймаут в секундах.
+     * @throws \InvalidArgumentException При некорректных аргументах.
+     * @throws \RuntimeException При ошибке создания каталога.
      */
     public function __construct($lockFilePath, $isBlocking = true, $maxWait = 5)
     {
+        if (!is_string($lockFilePath) || trim($lockFilePath) === ''
+            || strpos($lockFilePath, "\0") !== false || strpos($lockFilePath, '://') !== false) {
+            throw new \InvalidArgumentException('A local lock file path is required.');
+        }
+        $this->maxWait = $this->validateTimeout($maxWait);
         $this->lockFilePath = $lockFilePath;
         $this->pid = getmypid();
-        $this->isBlocking = $isBlocking;
-        $this->maxWait = $maxWait;
-
-        // Создаем директорию для lock-файла если не существует
-        $dir = dirname($this->lockFilePath);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        $this->isBlocking = (bool)$isBlocking;
+        $dir = dirname($lockFilePath);
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+            throw new \RuntimeException('Failed to create lock directory: ' . $dir);
         }
     }
 
     /**
-     * Ожидает освобождения блокировки без захвата
-     * 
-     * @param int $timeout Максимальное время ожидания в секундах
-     * @param int $checkInterval Интервал проверки в микросекундах (100000 = 100мс)
-     * @return bool True если блокировка освобождена, false при таймауте
+     * Ждёт освобождения, не удерживая блокировку после проверки.
+     * Результат — снимок состояния, не разрешение на защищённую операцию:
+     * перед такой операцией всё равно нужен Lock(). При timeout=0 проверяет один раз.
+     * @param int|float $timeout Максимальное ожидание в секундах.
+     * @param int $checkInterval Положительный интервал опроса в микросекундах.
+     * @return bool false при истечении таймаута.
+     * @throws \RuntimeException При ошибке открытия/проверки файла.
      */
     public function waitForUnlock($timeout = 5, $checkInterval = 100000)
     {
-        $startTime = microtime(true);
-        $timeoutMs = $timeout * 1000000;
-
-        while ((microtime(true) - $startTime) * 1000000 < $timeoutMs) {
-            if (!$this->isLockedByOtherProcess()) {
-                return true;
-            }
-            usleep($checkInterval);
+        $timeout = $this->validateTimeout($timeout);
+        if (!is_int($checkInterval) || $checkInterval <= 0) {
+            throw new \InvalidArgumentException('checkInterval must be a positive integer.');
         }
-
-        return false;
+        $deadline = $this->now() + $timeout;
+        do {
+            if (!$this->isLockedByOtherProcess()) return true;
+            if (!$this->pauseUntil($deadline, $checkInterval)) return false;
+        } while (true);
     }
 
     /**
-     * Пытается получить блокировку
-     * 
-     * @return bool Успешность получения блокировки
-     * @throws RuntimeException При ошибках файловой системы
+     * Захватывает блокировку; повторный захват этим объектом увеличивает счётчик.
+     * Обе ветки используют LOCK_NB: блокирующая повторяет попытки до maxWait,
+     * неблокирующая сразу возвращает false при занятости.
+     * @return bool false при занятости в неблокирующем режиме.
+     * @throws \RuntimeException При таймауте ожидания, ошибках flock или записи PID.
      */
     public function Lock()
     {
-        // Если уже владеем блокировкой - увеличиваем счетчик
+        $this->synchronizeProcess();
         if ($this->lockCount > 0) {
             $this->lockCount++;
             return true;
         }
-
-        $flags = LOCK_EX; // Эксклюзивная блокировка
-        if (!$this->isBlocking) {
-            $flags |= LOCK_NB; // Неблокирующий режим
+        $handle = $this->openHandle();
+        $keepHandle = false;
+        $deadline = $this->now() + $this->maxWait;
+        try {
+            do {
+                if ($this->tryAcquire($handle)) {
+                    $pid = (string)$this->pid;
+                    if (!@ftruncate($handle, 0) || !@rewind($handle)
+                        || @fwrite($handle, $pid) !== strlen($pid) || !@fflush($handle)) {
+                        throw new \RuntimeException('Failed to write lock metadata: ' . $this->lockFilePath);
+                    }
+                    $this->lockHandle = $handle;
+                    $this->lockCount = 1;
+                    $keepHandle = true;
+                    return true;
+                }
+                if (!$this->isBlocking) return false;
+                if (!$this->pauseUntil($deadline, 100000)) {
+                    // Старые вызывающие места не проверяют результат Lock().
+                    // Исключение не позволит им продолжить запись без блокировки.
+                    throw new \RuntimeException('Lock acquisition timed out: ' . $this->lockFilePath);
+                }
+            } while (true);
+        } finally {
+            // Закрытие также освобождает flock при исключении после захвата.
+            if (!$keepHandle) fclose($handle);
         }
-
-        $startTime = microtime(true);
-        $timeout = $this->maxWait;
-
-        do {
-            // Открываем файл блокировки
-            $this->lockHandle = fopen($this->lockFilePath, 'c+');
-            if (!$this->lockHandle) {
-                throw new \RuntimeException("Failed to open lock file: {$this->lockFilePath}");
-            }
-
-            // Пытаемся получить блокировку
-            if (flock($this->lockHandle, $flags)) {
-                // Записываем PID текущего процесса
-                ftruncate($this->lockHandle, 0);
-                fwrite($this->lockHandle, (string)$this->pid);
-                fflush($this->lockHandle);
-
-                $this->lockCount = 1;
-                $this->lastLockTime = time();
-                return true;
-            }
-
-            // Не удалось - закрываем хэндл
-            fclose($this->lockHandle);
-            $this->lockHandle = null;
-
-            // В неблокирующем режиме проверяем таймаут
-            if (!$this->isBlocking && (microtime(true) - $startTime) >= $timeout) {
-                return false;
-            }
-
-            // Ждем перед повторной попыткой
-            usleep(100000); // 100ms
-        } while ($this->isBlocking || (microtime(true) - $startTime) < $timeout);
-
-        return false;
     }
 
     /**
-     * Освобождает блокировку
+     * Уменьшает счётчик; последний Unlock освобождает дескриптор и блокировку.
+     * PID может остаться в файле: это диагностическая информация, не состояние lock.
+     * @throws \RuntimeException При ошибке освобождения ресурса.
      */
     public function Unlock()
     {
-        if ($this->lockCount <= 0) {
-            return;
-        }
-
-        $this->lockCount--;
-
-        // Если это последняя вложенная блокировка
-        if ($this->lockCount === 0 && $this->lockHandle !== null) {
-            // Очищаем файл
-            ftruncate($this->lockHandle, 0);
-            // Снимаем блокировку
-            flock($this->lockHandle, LOCK_UN);
-            // Закрываем файл
-            fclose($this->lockHandle);
-            $this->lockHandle = null;
+        $this->synchronizeProcess();
+        if ($this->lockCount <= 0) return;
+        if (--$this->lockCount > 0) return;
+        $handle = $this->lockHandle;
+        $this->lockHandle = null;
+        try {
+            if (!@flock($handle, LOCK_UN)) {
+                throw new \RuntimeException('Failed to unlock: ' . $this->lockFilePath);
+            }
+        } finally {
+            fclose($handle);
         }
     }
 
-    /**
-     * Проверяет, есть ли у нас блокировка
-     * 
-     * @return bool
-     */
+    /** @return bool Удерживает ли блокировку именно этот объект в текущем процессе. */
     public function isOwnedByUs()
     {
+        $this->synchronizeProcess();
         return $this->lockCount > 0;
     }
 
     /**
-     * Проверяет, заблокирован ли ресурс другим процессом
-     * 
-     * @return bool
+     * Проверяет занятость пробным LOCK_EX | LOCK_NB, не читая PID и возраст файла.
+     * Другой объект того же процесса также считается отдельным участником.
+     * При отсутствии файла создаёт постоянный lock-файл без удаления после проверки.
+     * @return bool true — занято, false — свободно или принадлежит этому объекту.
+     * @throws \RuntimeException Если состояние определить не удалось.
      */
     public function isLockedByOtherProcess()
     {
-        // Если блокировка наша - значит не заблокировано другими
-        if ($this->isOwnedByUs()) {
-            return false;
+        if ($this->isOwnedByUs()) return false;
+        $handle = $this->openHandle();
+        try {
+            return !$this->tryAcquire($handle);
+        } finally {
+            // Успешная пробная блокировка освобождается закрытием дескриптора.
+            fclose($handle);
         }
-
-        // Если файла блокировки нет - ресурс свободен
-        if (!file_exists($this->lockFilePath)) {
-            return false;
-        }
-
-        // Проверяем время последней модификации
-        $lockTime = filemtime($this->lockFilePath);
-        $currentTime = time();
-
-        // Если блокировка "зависла" (старше threshold) - очищаем
-        if ($currentTime - $lockTime > $this->staleLockThreshold) {
-            @unlink($this->lockFilePath);
-            return false;
-        }
-
-        // Проверяем PID блокирующего процесса
-        $lockingPid = @file_get_contents($this->lockFilePath);
-        if ($lockingPid === false) {
-            return false;
-        }
-
-        // Если процесс с этим PID еще существует - блокировка активна
-        return $lockingPid != $this->pid && $this->isProcessActive($lockingPid);
     }
 
     /**
-     * Проверяет активность процесса по PID
-     * 
-     * @param int $pid
-     * @return bool
+     * Открывает локальный lock-файл без усечения. Ошибка не означает «свободно».
+     * Каталог должен быть доверенным; внешнее удаление/подмена lock-файлов запрещено.
+     * @return resource
+     * @throws \RuntimeException При невозможности открыть файл.
      */
-    private function isProcessActive($pid)
+    private function openHandle()
     {
-        if (empty($pid) || !is_numeric($pid)) {
-            return false;
+        $handle = @fopen($this->lockFilePath, 'c+');
+        if ($handle === false) {
+            throw new \RuntimeException('Failed to open lock file: ' . $this->lockFilePath);
         }
-
-        // Пробуем posix_kill(), если доступна
-        if (function_exists('posix_kill')) {
-            return posix_kill($pid, 0);
-        }
-
-        // Если posix_kill() недоступна, используем exec
-        if (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN') {
-            // Windows: проверяем через tasklist
-            exec("tasklist /FI \"PID eq $pid\" 2>NUL", $output);
-            return !empty($output) && strpos(implode('', $output), (string)$pid) !== false;
-        } else {
-            // Linux: проверяем через ps или kill -0
-            exec("ps -p $pid 2>/dev/null", $output, $returnCode);
-            return $returnCode === 0 && count($output) > 1;
-        }
+        return $handle;
     }
 
     /**
-     * Деструктор - гарантирует освобождение блокировки
+     * Одна попытка захвата: отличает штатную занятость от ошибки flock().
+     * @param resource $handle
+     * @return bool
+     * @throws \RuntimeException При ошибке, не связанной с занятостью.
      */
+    private function tryAcquire($handle)
+    {
+        $wouldBlock = 0;
+        if (@flock($handle, LOCK_EX | LOCK_NB, $wouldBlock)) return true;
+        if ($wouldBlock) return false;
+        throw new \RuntimeException('Failed to check/acquire lock: ' . $this->lockFilePath);
+    }
+
+    /**
+     * Отбрасывает состояние, унаследованное после fork, не снимая lock родителя.
+     * LOCK_UN на унаследованном дескрипторе не вызывается.
+     */
+    private function synchronizeProcess()
+    {
+        $pid = getmypid();
+        if ($pid !== $this->pid) {
+            if (is_resource($this->lockHandle)) fclose($this->lockHandle);
+            $this->lockHandle = null;
+            $this->lockCount = 0;
+            $this->pid = $pid;
+        }
+    }
+
+    /** @return float Монотонное время, если доступно; fallback для PHP 5.6. */
+    private function now()
+    {
+        return function_exists('hrtime') ? hrtime(true) / 1000000000 : microtime(true);
+    }
+
+    /**
+     * Ограничивает сон оставшимся временем ожидания.
+     * @param float $deadline
+     * @param int $interval Микросекунды.
+     * @return bool false, если срок уже истёк.
+     */
+    private function pauseUntil($deadline, $interval)
+    {
+        $remaining = $deadline - $this->now();
+        if ($remaining <= 0) return false;
+        usleep((int)min($interval, max(1, ceil($remaining * 1000000))));
+        return true;
+    }
+
+    /**
+     * Валидирует неотрицательный конечный таймаут.
+     * @param int|float $timeout
+     * @return float
+     * @throws \InvalidArgumentException
+     */
+    private function validateTimeout($timeout)
+    {
+        if ((!is_int($timeout) && !is_float($timeout)) || !is_finite((float)$timeout) || $timeout < 0) {
+            throw new \InvalidArgumentException('Timeout must be a finite nonnegative number.');
+        }
+        return (float)$timeout;
+    }
+
+    /** Запрещает копирование объекта, удерживающего общий дескриптор. */
+    private function __clone() {}
+
+    /** Запрещает сериализацию владения блокировкой. @throws \RuntimeException */
+    public function __sleep()
+    {
+        throw new \RuntimeException('Lock objects cannot be serialized.');
+    }
+
+    /** Освобождает дескриптор без исключений; не снимает lock родителя после fork. */
     public function __destruct()
     {
-        while ($this->lockCount > 0) {
-            $this->Unlock();
-        }
+        if (is_resource($this->lockHandle)) fclose($this->lockHandle);
     }
 }
