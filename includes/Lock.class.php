@@ -16,6 +16,8 @@ class Lock
     private $lockHandle = null;
     /** @var int Глубина вложенного захвата этим объектом. */
     private $lockCount = 0;
+    /** @var int|null Режим внешнего захвата; вложенные чтения не ослабляют LOCK_EX. */
+    private $lockMode = null;
     /** @var int PID процесса, которому принадлежит состояние объекта. */
     private $pid;
     /** @var bool Ждать освобождения или выполнить одну попытку. */
@@ -78,8 +80,31 @@ class Lock
      */
     public function Lock()
     {
+        return $this->acquire(LOCK_EX);
+    }
+
+    /**
+     * Общая блокировка: допускает других читателей, исключает писателей.
+     * Внутри собственного LOCK_EX увеличивает глубину без понижения режима.
+     * @return bool false при занятости в неблокирующем режиме.
+     */
+    public function LockShared()
+    {
+        return $this->acquire(LOCK_SH);
+    }
+
+    /**
+     * SH -> EX запрещён: вызывающий код должен освободить SH и заново
+     * захватить EX с повторной проверкой данных, либо сразу использовать EX.
+     * @throws \LogicException При попытке повысить вложенную блокировку.
+     */
+    private function acquire($mode)
+    {
         $this->synchronizeProcess();
         if ($this->lockCount > 0) {
+            if ($this->lockMode === LOCK_SH && $mode === LOCK_EX) {
+                throw new \LogicException('Cannot upgrade a shared lock; acquire an exclusive lock before reading.');
+            }
             $this->lockCount++;
             return true;
         }
@@ -88,14 +113,16 @@ class Lock
         $deadline = $this->now() + $this->maxWait;
         try {
             do {
-                if ($this->tryAcquire($handle)) {
+                if ($this->tryAcquire($handle, $mode)) {
                     $pid = (string)$this->pid;
-                    if (!@ftruncate($handle, 0) || !@rewind($handle)
-                        || @fwrite($handle, $pid) !== strlen($pid) || !@fflush($handle)) {
+                    // Shared readers must never modify the diagnostic metadata.
+                    if ($mode === LOCK_EX && (!@ftruncate($handle, 0) || !@rewind($handle)
+                        || @fwrite($handle, $pid) !== strlen($pid) || !@fflush($handle))) {
                         throw new \RuntimeException('Failed to write lock metadata: ' . $this->lockFilePath);
                     }
                     $this->lockHandle = $handle;
                     $this->lockCount = 1;
+                    $this->lockMode = $mode;
                     $keepHandle = true;
                     return true;
                 }
@@ -124,6 +151,7 @@ class Lock
         if (--$this->lockCount > 0) return;
         $handle = $this->lockHandle;
         $this->lockHandle = null;
+        $this->lockMode = null;
         try {
             if (!@flock($handle, LOCK_UN)) {
                 throw new \RuntimeException('Failed to unlock: ' . $this->lockFilePath);
@@ -180,10 +208,10 @@ class Lock
      * @return bool
      * @throws \RuntimeException При ошибке, не связанной с занятостью.
      */
-    private function tryAcquire($handle)
+    private function tryAcquire($handle, $mode = LOCK_EX)
     {
         $wouldBlock = 0;
-        if (@flock($handle, LOCK_EX | LOCK_NB, $wouldBlock)) return true;
+        if (@flock($handle, $mode | LOCK_NB, $wouldBlock)) return true;
         if ($wouldBlock) return false;
         throw new \RuntimeException('Failed to check/acquire lock: ' . $this->lockFilePath);
     }
@@ -199,6 +227,7 @@ class Lock
             if (is_resource($this->lockHandle)) fclose($this->lockHandle);
             $this->lockHandle = null;
             $this->lockCount = 0;
+            $this->lockMode = null;
             $this->pid = $pid;
         }
     }

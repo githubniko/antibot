@@ -26,8 +26,6 @@ abstract class ListBase
 
         if (!$this->enabled) return; // выходим, если модуль выключен
         
-        $this->Lock->waitForUnlock(); // ждем разрешение класса блокировки процесса
-        
         $this->initListFile();
     }
 
@@ -61,12 +59,10 @@ abstract class ListBase
         try {
             if (!$this->validate($value)) {
                 $this->Logger->log("Error: The value `$value` failed validation", [get_class($this)]);
-                $this->Lock->Unlock();
                 return;
             }
 
             if ($this->isListed($value)) {
-                $this->Lock->Unlock();
                 return;
             }
 
@@ -74,11 +70,9 @@ abstract class ListBase
             $this->saveEntry($entry);
 
             $this->Logger->logMessage("Added to list: " . $value . " (" . $this->path . ")");
-        } catch (\Exception $e) {
+        } finally {
             $this->Lock->Unlock();
-            throw $e;
         }
-        $this->Lock->Unlock();
     }
 
     /**
@@ -89,27 +83,30 @@ abstract class ListBase
         if ($this->absolutePath === null) {
             return [];
         }
-
-        $arr = [];
-        $file = fopen($this->absolutePath, 'r');
-        if (!$file) {
-            $this->Logger->logMessage("Error reading file: " . $this->absolutePath, [get_class($this)]);
-            return false;
-        }
-
+        $this->Lock->LockShared();
         try {
-            while (($line = fgets($file)) !== false) {
-                $lineValue = $this->extractFromLine($line);
-                if (!empty($lineValue)) {
-                    array_push($arr, $lineValue);
-                }
+
+            $arr = [];
+            $file = fopen($this->absolutePath, 'r');
+            if (!$file) {
+                $this->Logger->logMessage("Error reading file: " . $this->absolutePath, [get_class($this)]);
+                return false;
             }
-        } catch (\Exception $e) {
-            fclose($file);
-            throw $e;
+
+            try {
+                while (($line = fgets($file)) !== false) {
+                    $lineValue = $this->extractFromLine($line);
+                    if (!empty($lineValue)) {
+                        array_push($arr, $lineValue);
+                    }
+                }
+            } finally {
+                fclose($file);
+            }
+            return $arr;
+        } finally {
+            $this->Lock->Unlock();
         }
-        fclose($file);
-        return $arr;
     }
 
     /**
@@ -125,35 +122,37 @@ abstract class ListBase
      */
     protected function checkInList($value)
     {
-        if (!is_file($this->absolutePath)) {
-            $this->Logger->log("Critical error: file list not found, check parameters " . $this->listName, [get_class($this)]);
-            return false;
-        }
-
-        $file = fopen($this->absolutePath, 'r');
-        if (!$file) {
-            $this->Logger->logMessage("Error reading file: " . $this->absolutePath, [get_class($this)]);
-            return false;
-        }
-
+        $this->Lock->LockShared();
         try {
-            while (($line = fgets($file)) !== false) {
-                $lineValue = $this->extractFromLine($line);
-                if (!empty($lineValue)) {
-                    if ($this->Comparison($lineValue, $value)) {
-                        $this->Logger->log("Found in list: `" . $lineValue . "` (" . $this->path . ")", [get_class($this)]);
-                        fclose($file);
-                        return true;
+            if (!is_file($this->absolutePath)) {
+                $this->Logger->log("Critical error: file list not found, check parameters " . $this->listName, [get_class($this)]);
+                return false;
+            }
+
+            $file = fopen($this->absolutePath, 'r');
+            if (!$file) {
+                $this->Logger->logMessage("Error reading file: " . $this->absolutePath, [get_class($this)]);
+                return false;
+            }
+
+            try {
+                while (($line = fgets($file)) !== false) {
+                    $lineValue = $this->extractFromLine($line);
+                    if (!empty($lineValue)) {
+                        if ($this->Comparison($lineValue, $value)) {
+                            $this->Logger->log("Found in list: `" . $lineValue . "` (" . $this->path . ")", [get_class($this)]);
+                            return true;
+                        }
                     }
                 }
+            } finally {
+                fclose($file);
             }
-        } catch (\Exception $e) {
-            fclose($file);
-            throw $e;
-        }
-        fclose($file);
 
-        return false;
+            return false;
+        } finally {
+            $this->Lock->Unlock();
+        }
     }
 
     /**
@@ -178,11 +177,9 @@ abstract class ListBase
 
                 $this->eventInitListFile();
             }
-        } catch (\Exception $e) {
+        } finally {
             $this->Lock->Unlock();
-            throw $e;
         }
-        $this->Lock->Unlock();
     }
 
     /**
