@@ -1385,8 +1385,8 @@ $wafsystem = \WAFSystem\WAFSystem::getInstance();
             <span class="ni-footer-separator sm:hidden">&bull;</span>
           </span>
           <span class="ni-footer-item sm:block sm:mb-1"><span data-translate="performance_security">Производительность и безопасность на платформе</span> <a
-              rel="noopener noreferrer" href="https://github.com/githubniko/antibot" id="brand_link"
-              target="_blank">AntibotWAF</a></span>
+              rel="noopener noreferrer" href="https://awaf.ru" id="brand_link"
+              target="_blank">AWAF.ru</a></span>
 
         </p>
         <script>

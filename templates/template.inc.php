@@ -554,8 +554,8 @@ $wafsystem = \WAFSystem\WAFSystem::getInstance();
                 <div class="ray-id">Ray ID: <code><?php echo $wafsystem->Profile->RayID; ?></code></div>
             </div>
             <div class="text-center" id="footer-text"><span data-translate="performance_security">Производительность и безопасность на платформе</span> <a
-                    rel="noopener noreferer" href="https://github.com/githubniko/antibot"
-                    target="_blank">AntibotWAF</a></div>
+                    rel="noopener noreferer" href="https://awaf.ru"
+                    target="_blank">AWAF.ru</a></div>
         </div>
     </div>
 </body>
